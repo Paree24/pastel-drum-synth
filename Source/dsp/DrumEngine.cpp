@@ -455,6 +455,11 @@ float DrumVoice::renderWithParams (const PartParams& pr) {
         postFx = velLpB;
         s = velLpA + velLpB;
     }
+    if (stealStep > 0.f) {
+        s *= stealFade; postFx *= stealFade;
+        stealFade -= stealStep;
+        if (stealFade <= 0.f) { active = false; rev = nullptr; stealStep = 0.f; }
+    }
     return s;
 }
 

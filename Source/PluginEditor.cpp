@@ -486,6 +486,7 @@ DrumEditor::FxChainView::FxChainView (DrumEditor& e, bool g) : ed (e), isGlobal 
         auto& ch = chain();
         if (selected < 0 || ch.slots[(size_t) selected].type.load() == FX_NONE) return;
         ch.slots[(size_t) selected].type = typeBox.getSelectedId() - 1;
+        ed.proc.ensureFxMemory(); // a new REVERB/DELAY gets its buffers now, not on the next timer tick
         refresh();
     };
     bypassB.setClickingTogglesState (true);
@@ -508,6 +509,7 @@ DrumEditor::FxChainView::FxChainView (DrumEditor& e, bool g) : ed (e), isGlobal 
             [this, free] (int id) {
                 if (id <= 0) return;
                 FxProcessor::defaultSlot (id - 1, chain().slots[(size_t) free]);
+                ed.proc.ensureFxMemory();
                 selectSlot (free);
             });
     };

@@ -146,6 +146,8 @@ struct DrumVoice {
     float sfxLfoPh = 0.f, sfxB = 0.f;                                  // SFX LFO + FM modulator phases
     float panL = 0.7f, panR = 0.7f;
     float choke = 0.f;
+    float stealFade = 1.f, stealStep = 0.f; // a stolen voice fades out (copied to a spare slot)
+    juce::uint32 order = 0;                 // trigger order (the oldest voice is stolen first)
     float velLpK = 1.f, velLpA = 0.f, velLpB = 0.f; // velocity tone (1 = open)
     void setVelTone (float vel, float amt) {
         const float fc = velToneHz (vel, amt);

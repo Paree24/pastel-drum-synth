@@ -124,7 +124,7 @@ struct FdnReverb {
     int pos[N] = {}, apPos[NAP] = {}, outPos[2][NOUT] = {};
     float damp[N] = {}, lfo[N] = {}, lfoInc[N] = {};
 
-    FdnReverb() { prepare (44100.f); }
+    FdnReverb() = default; // unallocated until prepare(): callers gate on SlotDsp::heavyReady
     static const float* lineMs() {
         static const float m[N] = { 21.7f, 24.3f, 27.1f, 29.9f, 33.1f, 36.7f, 40.3f, 44.3f,
                                     48.7f, 53.3f, 58.1f, 63.7f, 69.1f, 75.7f, 82.3f, 89.9f };
@@ -238,7 +238,9 @@ struct Biquad {
     }
 };
 
-// ---- per-slot DSP state (preallocated) ----
+// ---- per-slot DSP state (light state preallocated, reverb/delay lazily) ----
+// 142 slots each owning a 2 x 2 s delay + an FDN used to commit ~440 MB per
+// instance; the memory now exists only for slots that are (or were) REVERB/DELAY.
 struct SlotDsp {
     // EQ: 4 smoothed peaking bands (no audio-thread allocation, no zipper)
     Biquad eq[4];
@@ -251,14 +253,19 @@ struct SlotDsp {
     FdnReverb reverb;
     // filter stages (FILTER type reuses its own state, not the EQ's)
     ResFilter fltA, fltB;
-    juce::AudioBuffer<float> delayBuf { 2, 192000 * 2 };
+    juce::AudioBuffer<float> delayBuf;           // 2 ch; sized by allocateHeavy()
     int delayPos = 0;
     float fbLp = 0.f, dlyHp = 0.f, modPh = 0.f; // delay damping / HP / MOD phase
     float tiltLp = 0.f;                          // EQ tilt split
     float revTone = 0.f;                         // reverb wet tone LP
     juce::dsp::ProcessSpec spec {};
+    // reverb + delay buffers exist only once heavyReady is set (release
+    // store after allocation; the audio thread acquires before touching them)
+    std::atomic<bool> heavyReady { false };
 
-    void prepare (const juce::dsp::ProcessSpec& s);
+    void prepare (const juce::dsp::ProcessSpec& s); // light state; re-sizes heavy buffers if already allocated
+    void allocateHeavy (double sampleRate);         // message thread / prepare only
+    void ensureHeavy (double sampleRate) { if (! heavyReady.load (std::memory_order_acquire)) { allocateHeavy (sampleRate); heavyReady.store (true, std::memory_order_release); } }
     void reset();
 };
 
@@ -267,6 +274,9 @@ struct FxProcessor {
     // process mono sample through one slot; returns processed
     static float processSlot (FxSlot& slot, SlotDsp& dsp, float x, float sr);
     static void processChain (FxChainState& chain, SlotDsp* dsps, float& L, float& R, float sr);
+    static bool needsHeavy (int type) { return type == FX_REVERB || type == FX_DELAY; }
+    // message thread: allocate reverb/delay memory for any slot that needs it
+    static void ensureHeavyForChain (const FxChainState& chain, SlotDsp* dsps, double sr);
     // shared send returns (wet only): REV DECAY/DAMP 0..1, DLY TIME/FDBK 0..1
     static void sendReverbStereo (SlotDsp& dsp, float x, float decay, float damp, float& outL, float& outR);
     static float rt60FromKnob (float v01) { return 0.15f * std::pow (133.f, juce::jlimit (0.f, 1.f, v01)); } // 0.15 .. 20 s

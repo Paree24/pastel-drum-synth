@@ -6,19 +6,25 @@ void SlotDsp::prepare (const juce::dsp::ProcessSpec& s) {
     spec = s;
     for (auto& f : eq) f.reset();
     for (int i = 0; i < 4; ++i) eqSm[i] = 0.f;
-    reverb.prepare ((float) s.sampleRate);
     fltA.setSampleRate ((float) s.sampleRate);
     fltB.setSampleRate ((float) s.sampleRate);
     fltA.reset(); fltB.reset();
-    delayBuf.setSize (2, (int) (s.sampleRate * 2.0) + 64, false, true, true);
+    if (heavyReady.load (std::memory_order_acquire)) allocateHeavy (s.sampleRate); // new rate: re-size (audio is stopped)
     reset();
+}
+void SlotDsp::allocateHeavy (double sampleRate) {
+    reverb.prepare ((float) sampleRate);
+    // 2.1 s covers the slot delay and the send delay (sendDelayMaxSec) plus reverb PRE
+    delayBuf.setSize (2, (int) (sampleRate * FxProcessor::sendDelayMaxSec) + 64, false, true, false);
+    delayBuf.clear(); delayPos = 0;
 }
 void SlotDsp::reset() {
     for (auto& f : eq) f.reset();
     fltA.reset(); fltB.reset();
     eqSm[0]=eqSm[1]=eqSm[2]=eqSm[3]=0.f;
     compEnv = 0.f; trAF = trAS = trRF = trRS = trG = 0.f;
-    reverb.reset(); delayBuf.clear(); delayPos = 0; fbLp = dlyHp = modPh = tiltLp = revTone = 0.f;
+    if (heavyReady.load (std::memory_order_acquire)) { reverb.reset(); delayBuf.clear(); }
+    delayPos = 0; fbLp = dlyHp = modPh = tiltLp = revTone = 0.f;
 }
 
 void FxProcessor::prepareAll (SlotDsp* dsps, int n, const juce::dsp::ProcessSpec& spec) {
@@ -63,6 +69,7 @@ float FxProcessor::processSlot (FxSlot& slot, SlotDsp& dsp, float x, float sr) {
     if (slot.bypass) return x;
     int type = slot.type.load();
     if (! isUsableFx (type)) return x; // empty / retired slot: hard bypass
+    if (needsHeavy (type) && ! dsp.heavyReady.load (std::memory_order_acquire)) return x; // memory not there yet: dry
     float p0 = slot.p0.load(), p1 = slot.p1.load(), p2 = slot.p2.load();
     float p3 = slot.p3.load(), p4 = slot.p4.load(), p5 = slot.p5.load();
     float wet = juce::jlimit (0.f, 1.f, p5);
@@ -233,6 +240,11 @@ void FxProcessor::processChain (FxChainState& chain, SlotDsp* dsps, float& L, fl
         }
     // mono-ize back with slight stereo from chain (width handled in voice); keep stereo equal
     L = m; R = m;
+}
+
+void FxProcessor::ensureHeavyForChain (const FxChainState& chain, SlotDsp* dsps, double sr) {
+    for (int i = 0; i < FxChainState::NumSlots; ++i)
+        if (needsHeavy (chain.slots[(size_t) i].type.load())) dsps[i].ensureHeavy (sr);
 }
 
 void FxProcessor::sendReverbStereo (SlotDsp& dsp, float x, float decay, float damp, float& outL, float& outR) {

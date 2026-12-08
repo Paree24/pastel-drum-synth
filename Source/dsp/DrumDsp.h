@@ -115,6 +115,7 @@ struct AnalogOsc {
     }
     float next() {
         driftPhase += 2.f * juce::MathConstants<float>::pi * 0.7f / sr;
+        if (driftPhase >= juce::MathConstants<float>::twoPi) driftPhase -= juce::MathConstants<float>::twoPi; // stays precise for hours
         float drift = driftAmt * 0.004f * std::sin (driftPhase) ;
         float f = juce::jmax (1.f, freq * (1.f + drift));
         float inc = f / sr;
@@ -153,9 +154,13 @@ struct NoiseGen {
     float metalPhase[4] = {0.13f,0.31f,0.57f,0.83f};
     float resLp = 0.f, resBp = 0.f;
     float crackleTimer = 0.f;
+    float wowPh = 0.f;               // tape wow (per generator: it used to be a shared static)
     int bitDepth = 8;
+    float rateScale = 1.f;           // 44100 / sr: the colours below were voiced at 44.1 kHz
 
-    void setSampleRate (float s) { sr = s; }
+    void setSampleRate (float s) { sr = s; rateScale = 44100.f / juce::jmax (1.f, s); }
+    // a one-pole coefficient voiced at 44.1 kHz, converted to this rate (same cutoff)
+    float k44 (float k) const { return rateScale == 1.f ? k : 1.f - std::pow (1.f - juce::jlimit (0.f, 0.999f, k), rateScale); }
     void reset() { b0=b1=b2=b3=b4=b5=b6=0; lp1=lp2=resLp=resBp=0; crackleTimer=0; }
 
     float white() { return rng.nextFloat() * 2.f - 1.f; }
@@ -172,7 +177,7 @@ struct NoiseGen {
                 return juce::jlimit (-1.f, 1.f, p * 0.35f);
             }
             case 2: { // violet/blue (HP-ish: differentiate white)
-                float hp = w - lp1; lp1 += 0.02f * (w - lp1);
+                float hp = w - lp1; lp1 += k44 (0.02f) * (w - lp1);
                 float bright = juce::jlimit (0.f, 1.f, tone);
                 return juce::jlimit (-1.f, 1.f, hp * (0.6f + 1.6f * bright) + w * 0.15f);
             }
@@ -189,22 +194,22 @@ struct NoiseGen {
             case 4: { // digital: bitcrushed + rate crushed noise
                 float steps = std::pow (2.f, 3.f + 5.f * (1.f - tone));
                 float q = std::round (w * steps) / steps;
-                lp2 += (0.05f + 0.5f * tone) * (q - lp2);
+                lp2 += k44 (0.05f + 0.5f * tone) * (q - lp2);
                 return juce::jlimit (-1.f, 1.f, lp2 * 1.2f);
             }
             case 5: { // crackle: sparse impulses + bed
                 crackleTimer -= 1.f;
                 float bed = w * 0.08f;
                 if (crackleTimer <= 0.f) {
-                    crackleTimer = 20.f + rng.nextFloat() * (2000.f - 1900.f * tone);
+                    crackleTimer = (20.f + rng.nextFloat() * (2000.f - 1900.f * tone)) / rateScale; // same density at any rate
                     return juce::jlimit (-1.f, 1.f, (rng.nextFloat()*2.f-1.f) * 0.9f);
                 }
                 return bed;
             }
             case 6: { // tape: dark LP noise + slight AM wow
-                static thread_local float wowPh = 0.f;
                 wowPh += 2.f * juce::MathConstants<float>::pi * 4.f / sr;
-                float cutoff = 0.02f + 0.25f * tone;
+                if (wowPh >= juce::MathConstants<float>::twoPi) wowPh -= juce::MathConstants<float>::twoPi;
+                float cutoff = k44 (0.02f + 0.25f * tone);
                 lp1 += cutoff * (w - lp1);
                 return juce::jlimit (-1.f, 1.f, lp1 * (1.f + 0.15f * std::sin (wowPh)) * 1.6f);
             }

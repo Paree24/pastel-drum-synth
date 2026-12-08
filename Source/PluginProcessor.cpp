@@ -162,7 +162,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout DrumProcessor::makeLayout() 
 
 void DrumProcessor::prepareToPlay (double sr, int block) {
     sampleRate = sr;
-    tailLenSamples = (int) (sr * 4.0); // 4 s tail budget for delay/reverb ring-out
+    // a chain stops after 2.5 s of output below -90 dBFS (longer than the
+    // longest delay gap), and its FX state is cleared then: a fixed 4 s used to
+    // freeze long reverbs mid-ring and replay them on the next hit
+    tailLenSamples = (int) (sr * 2.5);
     spec.sampleRate = sr; spec.maximumBlockSize = (juce::uint32) block; spec.numChannels = 2;
     for (int p = 0; p < NumParts; ++p) {
         for (auto& v : parts[p].voices) v.prepare ((float) sr);
@@ -170,10 +173,9 @@ void DrumProcessor::prepareToPlay (double sr, int block) {
     }
     FxProcessor::prepareAll (globalDsp, FxChainState::NumSlots, spec);
     FxProcessor::prepareAll (globalDspR, FxChainState::NumSlots, spec);
-    sendRevDsp.prepare (spec); sendDlyDsp.prepare (spec);
-    // the send delay also runs tempo-synced: room for a 1/2 note at slow tempos
-    sendDlyDsp.delayBuf.setSize (2, (int) (sr * FxProcessor::sendDelayMaxSec) + 64, false, true, false);
-    sendDlyDsp.delayBuf.clear(); sendDlyDsp.delayPos = 0;
+    // the send returns are always live (the delay sizes for a tempo-synced 1/2 note)
+    for (auto* d : { &sendRevDsp, &sendDlyDsp }) { d->prepare (spec); d->ensureHeavy (sr); d->reset(); }
+    ensureFxMemory();
     prepareLimiter();
     pullApvtsToParts();
 }
@@ -201,6 +203,10 @@ bool DrumProcessor::macroOffsets (int p, float* off) const {
 
 // audio + message thread: cached pointer reads, no allocation
 void DrumProcessor::pullApvtsToParts() {
+    const juce::SpinLock::ScopedLockType lock (partsLock);
+    pullApvtsToPartsLocked();
+}
+void DrumProcessor::pullApvtsToPartsLocked() {
     for (int p = 0; p < NumParts; ++p) {
         auto& pe = parts[p];
         float off[NumMacroTargets];
@@ -239,10 +245,24 @@ void DrumProcessor::triggerPart (int part, float vel) {
         for (int p = 0; p < NumParts; ++p) if (p != part && parts[p].choke.load() == g)
             for (auto& v : parts[p].voices) if (v.active) v.chokeNow (80.f - 75.f * chokeAmt);
     float tuneOff = parts[part].tune;
-    // find free voice
+    // find a free voice; else steal the oldest one, which fades out (3 ms) in
+    // a spare slot instead of being cut mid-waveform (fast rolls used to click)
+    auto& pv = parts[part].voices;
     DrumVoice* tgt = nullptr;
-    for (auto& v : parts[part].voices) if (! v.active) { tgt = &v; break; }
-    if (! tgt) tgt = &parts[part].voices[0]; // steal oldest-ish
+    for (int k = 0; k < MaxVoicesPerPart && ! tgt; ++k) if (! pv[k].active) tgt = &pv[k];
+    if (! tgt) {
+        tgt = &pv[0];
+        for (int k = 1; k < MaxVoicesPerPart; ++k) if (pv[k].order - tgt->order > 0x80000000u) tgt = &pv[k];
+        for (int k = MaxVoicesPerPart; k < MaxVoicesPerPart + SpareVoicesPerPart; ++k)
+            if (! pv[k].active) {
+                pv[k] = *tgt;
+                pv[k].stealFade = 1.f;
+                pv[k].stealStep = 1.f / juce::jmax (1.f, 0.003f * (float) sampleRate);
+                break;
+            }
+    }
+    tgt->stealStep = 0.f; tgt->stealFade = 1.f;
+    tgt->order = ++triggerCounter;
     if (parts[part].params.reverse) {
         RevBuf::Ptr b;
         { const juce::SpinLock::ScopedLockType sl (parts[part].revLock); b = parts[part].revCur; }
@@ -260,7 +280,9 @@ void DrumProcessor::triggerPart (int part, float vel) {
 void DrumProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi) {
     juce::ScopedNoDenormals noDenormals;
     midiLearn.process (midi); // learned CCs land before this block renders
-    pullApvtsToParts(); // cheap pointer reads; no allocation
+    const juce::SpinLock::ScopedTryLockType partsTry (partsLock);
+    if (! partsTry.isLocked()) { buffer.clear(); return; } // a kit load is writing the parts right now
+    pullApvtsToPartsLocked(); // cheap pointer reads; no allocation
     if (int a = auditionReq.exchange (-1); a >= 0 && a < NumParts) triggerPart (a, 0.9f);
 
     int N = buffer.getNumSamples();
@@ -353,7 +375,9 @@ void DrumProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
             m += post; // clean layer joins after the part chain
             // capture post-FX waveform for scope/analyzer (freezes when tail ends)
             pe.scope.push (m);
-            if (! va) --pe.tail;
+            if (std::abs (m) > kTailFloor) pe.tail = tailLenSamples;
+            else if (! va && --pe.tail <= 0)
+                for (auto& d : pe.fxDsp) d.reset();
             if (silent[p]) { pe.meter.store (meter * 0.9995f, std::memory_order_relaxed); continue; }
             float pan = juce::jlimit (0.f, 1.f, pe.pan);
             float gl = std::cos (pan * juce::MathConstants<float>::halfPi);
@@ -397,7 +421,8 @@ void DrumProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
             FxProcessor::sendReverbStereo (sendRevDsp, revIn, revDecay.load(), revDamp.load(), rL, rR);
             mixL += rL + dL;
             mixR += rR + dR;
-            if (! anySound) --sendTail;
+            if (std::abs (rL) + std::abs (rR) + std::abs (dL) + std::abs (dR) > kTailFloor) sendTail = tailLenSamples;
+            else if (! anySound && --sendTail <= 0) { sendRevDsp.reset(); sendDlyDsp.reset(); }
         }
         float gL = mixL, gR = mixR;
         // global chain runs per channel (own DSP state for L and R): pans survive
@@ -408,7 +433,9 @@ void DrumProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
                 gL = FxProcessor::processSlot (globalFx.slots[(size_t) idx], globalDsp[idx], gL, sr);
                 gR = FxProcessor::processSlot (globalFx.slots[(size_t) idx], globalDspR[idx], gR, sr);
             }
-            if (! anySound) --globalTail;
+            if (std::abs (gL) + std::abs (gR) > kTailFloor) globalTail = tailLenSamples;
+            else if (! anySound && --globalTail <= 0)
+                for (int k = 0; k < FxChainState::NumSlots; ++k) { globalDsp[k].reset(); globalDspR[k].reset(); }
         }
         float mg = masterGain.load();
         if (! std::isfinite (mg)) { mg = 0.8f; masterGain.store (mg); }
@@ -604,12 +631,16 @@ void DrumProcessor::applyStateVT (const juce::ValueTree& v) {
     dlyTime = (float) v.getProperty ("dlyTime", 0.35f);  dlyFb = (float) v.getProperty ("dlyFb", 0.35f);
     dlySync = juce::jlimit (-1, TempoSync::NumDivisions - 1, (int) v.getProperty ("dlySync", -1)); // older files: free time
     selectedPart = juce::jlimit (0, NumParts - 1, (int) v.getProperty ("selected", 0));
-    for (int p = 0; p < NumParts && p < v.getNumChildren() - 1; ++p)
-        partFromVT (p, v.getChild (p));
-    if (v.getNumChildren() > NumParts) {
-        globalFx.fromVT (v.getChild (NumParts));
-        FxProcessor::normaliseChainOrder (globalFx);
+    {
+        const juce::SpinLock::ScopedLockType lock (partsLock);
+        for (int p = 0; p < NumParts && p < v.getNumChildren() - 1; ++p)
+            partFromVT (p, v.getChild (p));
+        if (v.getNumChildren() > NumParts) {
+            globalFx.fromVT (v.getChild (NumParts));
+            FxProcessor::normaliseChainOrder (globalFx);
+        }
     }
+    ensureFxMemory();
     applyKitToApvts();
     pullApvtsToParts();
     updateReverseCaches();   // reversed parts play backwards from the very first hit after a load
@@ -740,7 +771,8 @@ void DrumProcessor::pastePart (int part) {
     }
     v.setProperty ("mute", parts[part].mute.load(), nullptr);   // pasting a sound, not mixer switches
     v.setProperty ("solo", parts[part].solo.load(), nullptr);
-    partFromVT (part, v);
+    { const juce::SpinLock::ScopedLockType lock (partsLock); partFromVT (part, v); }
+    ensureFxMemory();
     applyKitToApvts(); pullApvtsToParts();
     updateReverseCaches();
     ++stateVersion;
@@ -752,8 +784,11 @@ void DrumProcessor::clearPart (int part) {
     juce::ValueTree blank = parts[part].params.toVT();
     blank.setProperty ("mute", parts[part].mute.load(), nullptr);
     blank.setProperty ("solo", parts[part].solo.load(), nullptr);
-    FxProcessor::clearChain (parts[part].fx);
-    partFromVT (part, blank);   // default level / pan / sends / tune / choke / macros
+    {
+        const juce::SpinLock::ScopedLockType lock (partsLock);
+        FxProcessor::clearChain (parts[part].fx);
+        partFromVT (part, blank);   // default level / pan / sends / tune / choke / macros
+    }
     applyKitToApvts(); pullApvtsToParts();
     updateReverseCaches();
     ++stateVersion;
@@ -1098,6 +1133,13 @@ std::vector<float> DrumProcessor::renderThumbnail (int p, int buckets, juce::uin
 // reversed on the message thread; hits then play that buffer. Re-rendered when any setting
 // that shapes the sound changes. The pool keeps every buffer alive until no voice holds it,
 // so the audio thread never frees memory.
+void DrumProcessor::ensureFxMemory() {
+    if (sampleRate <= 0) return;
+    for (auto& pe : parts) FxProcessor::ensureHeavyForChain (pe.fx, pe.fxDsp, sampleRate);
+    FxProcessor::ensureHeavyForChain (globalFx, globalDsp, sampleRate);
+    FxProcessor::ensureHeavyForChain (globalFx, globalDspR, sampleRate);
+}
+
 void DrumProcessor::updateReverseCaches (bool force) {
     const double sr = sampleRate;
     const double now = juce::Time::getMillisecondCounterHiRes();

@@ -47,6 +47,7 @@ public:
 
     // ---- public engine API for UI ----
     static constexpr int MaxVoicesPerPart = 4;
+    static constexpr int SpareVoicesPerPart = 2; // fade-out room for stolen voices (never take new hits)
     static constexpr int NumChokeGroups = 8;
     static constexpr int NumMacros = 4, MaxMacroTargets = 8;
     // macro targets: synth slots 0..19, model knobs, then the mixer values
@@ -54,7 +55,7 @@ public:
     struct MacroTarget { std::atomic<int> param { -1 }; std::atomic<float> depth { 0.f }; };
     struct Macro { juce::String name; MacroTarget t[MaxMacroTargets]; };
     struct PartEngine {
-        DrumVoice voices[MaxVoicesPerPart];
+        DrumVoice voices[MaxVoicesPerPart + SpareVoicesPerPart];
         PartParams params;
         float level = 0.8f, pan = 0.5f, tune = 0.f;   // tune: audio thread copy (macro-modulated)
         std::atomic<bool> mute { false }, solo { false };
@@ -114,7 +115,12 @@ public:
     void setTune (int part, float semis);
     float getTune (int part) const;
     static int defaultChoke (int part) { return part == ClosedHat || part == OpenHat ? 1 : 0; }
-    void pullApvtsToParts(); // message thread: read apvts -> parts (also called at block start cheaply)
+    void pullApvtsToParts();          // message thread: takes partsLock
+    void pullApvtsToPartsLocked();    // caller holds partsLock (the audio thread, per block)
+    // Guards the parts' params + FX chains between message-thread loads/edits
+    // and the audio thread. The audio thread only ever TRIES it (a block that
+    // overlaps a kit load renders silent rather than from a half-written part).
+    juce::SpinLock partsLock;
 
     // randomize locks: per part, synth slots 0..19 + WAVE, NOISE, the two
     // sends and the whole FX chain. Locked items are never touched by
@@ -184,6 +190,8 @@ public:
 
 private:
     double sampleRate = 44100.0;
+    juce::uint32 triggerCounter = 0;
+    static constexpr float kTailFloor = 3.2e-5f; // -90 dBFS: below this a ringing chain counts as silent
     juce::dsp::ProcessSpec spec {};
     static constexpr float LimitCeiling = 0.9661f;   // -0.3 dBFS
     PeakLimiter limiter;                              // Main only; its lookahead is the plugin latency
@@ -199,7 +207,12 @@ private:
     bool macroOffsets (int p, float* off) const;
     void randomizeModel (int part, float intensity);
     void mutateModel (int part, float amount);
-    void timerCallback() override { updateReverseCaches (false); }
+    void timerCallback() override { ensureFxMemory(); updateReverseCaches (false); }
+public:
+    // message thread: allocate reverb/delay memory for every slot that is
+    // REVERB/DELAY (cheap when nothing changed). Also called after edits/loads.
+    void ensureFxMemory();
+private:
     static BusesProperties makeBuses();
     juce::ReferenceCountedArray<RevBuf> revPool;   // keeps every reversed buffer alive until no voice holds it
     // REVERSE throttle: a changed sound renders once its knobs settle (or every MaxWait while dragged)
